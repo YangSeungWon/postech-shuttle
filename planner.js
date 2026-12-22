@@ -21,7 +21,8 @@ const BOARD_SLACK = 1;
  * @param {{ll:number[], label:string}} from 출발지
  * @param {{ll:number[], label:string}} to   도착지
  * @param {number} depart 출발 가능 시각(분)
- * @param {object} ctx  { ROUTES, STOP_LIST, isOn, walk }
+ * @param {object} ctx  { ROUTES, STOP_LIST, isOn, walk, nextDays }
+ *   nextDays            → [{days, isOn}] 오늘 차가 없을 때 차례로 볼 운행일
  *   walk.fromPoint(ll)  → [{min, m, coords}|null] 정류장별 도보
  *   walk.between(i, j)  → {min, m, coords}|null   정류장 간 도보
  *   walk.direct(a, b)   → {min, m, coords}|null   두 지점 직접 도보
@@ -207,6 +208,18 @@ function firstOfDay(from, to, ctx, want, since = 0) {
     .sort((a, b) => a.leave - b.leave);
 }
 
+/* 다음 운행일 안. 순환만 쉬는 날에는 그 길에 차가 없을 수 있으므로 차가
+   나올 때까지 다음 날로 넘어간다. nextDay 에는 며칠 뒤인지를 적는다. */
+function firstOfNextDay(from, to, ctx, want) {
+  for (const d of ctx.nextDays) {
+    const got = firstOfDay(from, to, { ...ctx, isOn: d.isOn }, want, 0);
+    if (!got.length) continue;
+    for (const r of got) r.nextDay = d.days;
+    return got;
+  }
+  return [];
+}
+
 /* 어느 노선을 탄 안인가 — 지곡·유강은 출발 시각마다 id 가 다르므로 무리로 본다 */
 const family = r => r.legs.filter(l => l.kind === 'ride')
                           .map(l => l.route.group || l.route.name).join('>');
@@ -225,8 +238,7 @@ function planTripSeries(from, to, depart, ctx, want = 3) {
        "갈 방법이 없다" 와 "오늘은 끝났다" 는 다른 말이므로 첫차를 찾아 준다. */
     const next = firstOfDay(from, to, ctx, want, depart);
     if (next.length) { for (const r of next) r.later = true; return next; }
-    const tomorrow = firstOfDay(from, to, ctx, want, 0);
-    for (const r of tomorrow) r.nextDay = true;
+    const tomorrow = firstOfNextDay(from, to, ctx, want);
     return tomorrow.length ? tomorrow : first;
   }
   /* 뒤차를 붙일 때 아무거나 붙이면 안 된다. 3분이면 가는 길에 "나중에 떠나는"
@@ -279,7 +291,7 @@ function planTripSeries(from, to, depart, ctx, want = 3) {
   }
   // 세로 목록이라 따로 두어도 눈에 들어온다 — 지금 탈 수 있는 것과 섞지 않는다
   if (!out.some(hasRide)) {
-    for (const r of firstOfDay(from, to, ctx, want, 0)) { r.nextDay = true; out.push(r); }
+    out.push(...firstOfNextDay(from, to, ctx, want));
   }
   /* 점선으로 뗄지는 어디서 온 안인지가 아니라 언제 떠나는지가 정한다.
      09:00 차는 실선인데 09:05 차만 점선인 목록을 내놓고 있었다. */

@@ -34,9 +34,15 @@ function serviceDay(d = new Date()) {
             + `${String(d.getDate()).padStart(2, '0')}`;
   const name = SERVICE.holidays?.[iso];
   if (name) return { runs: false, why: 'holiday', name };
-  return { runs: true };
+  // 순환만 쉬는 날 — 지곡·유강은 그대로 다닌다
+  return { runs: true, noLoops: SERVICE.noLoops?.find(p => p.from <= iso && iso <= p.to) };
 }
 const today = () => serviceDay();
+/* 그날 이 노선이 다니는가 */
+const runsOn = (r, day) => day.runs && !(day.noLoops && r.kind === 'circulation');
+const monthDay = d => d.toLocaleDateString(LANG === 'en' ? 'en-US' : 'ko-KR',
+                                           { month: 'short', day: 'numeric' });
+const noLoopsText = p => T.noLoops(p[LANG] || p.ko, monthDay(new Date(p.to + 'T00:00:00')));
 
 let simMinutes = null;                        // null이면 실제 시각
 function realNow() {
@@ -182,25 +188,37 @@ function arrivalsForGroup(name, t) {
 
 /* 다음 운행일. 밤에 오늘 차가 다 끊기면 내일 첫차를 보고 싶어진다.
    주말·공휴일이 끼면 며칠 건너뛴다 — 금요일 밤에는 월요일 첫차다. */
-function nextServiceDay(from = new Date()) {
-  for (let i = 1; i <= 10; i++) {
+/* 순환만 쉬는 날이 끼면 다음 운행일이 노선마다 다르다. 그래서 가장 가까운
+   운행일 하나가 아니라, 다니는 노선이 다른 날마다 가장 이른 것을 순서대로 준다. */
+function nextServiceDays(from = new Date()) {
+  const out = [];
+  for (let i = 1; i <= 21; i++) {
     const d = new Date(from);
     d.setDate(d.getDate() + i);
-    if (serviceDay(d).runs) return { days: i, date: d };
+    const service = serviceDay(d);
+    if (!service.runs || out.some(o => !o.service.noLoops === !service.noLoops)) continue;
+    out.push({ days: i, service });
   }
-  return null;
+  return out;
 }
 
-function arrivalsAt(stopName, t, day = 0) {
+function arrivalsAt(stopName, t) {
+  const now = arrivalsOn(stopName, t, 0, today());
+  if (now.length) return now;
   // 오늘 차가 없으면(운행일이 아니거나 다 끊겼으면) 다음 운행일 첫차를 본다.
   // 다음 운행일이 늘 내일인 것은 아니다 — 토요일에는 이틀 뒤 월요일이다.
-  if (day === 0 && !today().runs) {
-    const nx = nextServiceDay();
-    if (nx) return arrivalsAt(stopName, -1e9, nx.days);
+  for (const nx of nextServiceDays()) {
+    // -1e9 를 넘겨 그날 첫차부터 담는다
+    const got = arrivalsOn(stopName, -1e9, nx.days, nx.service);
+    if (got.length) return got;
   }
+  return [];
+}
+
+function arrivalsOn(stopName, t, day, service) {
   const out = [];
   for (const r of ROUTES) {
-    if (!rides(r)) continue;
+    if (!rides(r) || !runsOn(r, service)) continue;
     // 마지막 정류장은 그 운행의 종점이라 탈 수 없다. 들어오는 차를 "곧 도착"
     // 으로 보여 주면 못 타는 차를 기다리게 된다. 순환노선도 종점에 들어온 뒤
     // 다시 나가는 시각이 따로 있으므로 그것만 보여 주면 된다.
@@ -219,14 +237,9 @@ function arrivalsAt(stopName, t, day = 0) {
     const [at, idx] = times[0];
     const next = r.stops[idx + 1];
     out.push({
-      route: r, at, eta: at - t, after: times[1]?.[0] ?? null, day,
+      route: r, at, eta: at - t + day * 1440, after: times[1]?.[0] ?? null, day,
       toward: next ? baseName(canon(next)) : null,
     });
-  }
-  if (!out.length && day === 0) {
-    const nx = nextServiceDay();
-    // -1e9 를 넘겨 그날 첫차부터 담는다
-    if (nx) return arrivalsAt(stopName, -1e9, nx.days);
   }
   return out.sort((a, b) => a.eta - b.eta);
 }
@@ -238,10 +251,10 @@ function arrivalsAt(stopName, t, day = 0) {
 const MAX_WAIT = 10;
 
 function activeBuses(t) {
-  if (!today().runs) return [];
+  const service = today();
   const buses = [];
   for (const r of ROUTES) {
-    if (!isOn(r)) continue;
+    if (!isOn(r) || !runsOn(r, service)) continue;
     r.tripsMin.forEach((trip, ti) => {
       const start = trip[0], end = trip[trip.length - 1];
 
@@ -855,7 +868,7 @@ if (new URLSearchParams(location.search).has('debug')) {
     /* 지도에서 한 노선만 보고 있다고 해서 그 노선으로만 길을 찾으면 안 된다.
      isOn 은 화면에 무엇을 그릴지 고르는 것이지 어느 차를 탈 수 있는지가
      아니다 — 유강을 켜 둔 채 길찾기를 하면 순환이 통째로 사라졌다. */
-  const ctx = { ROUTES, STOP_LIST, isOn: () => true, walk: walkNet };
+  const ctx = tripContext();
     return { all:    planTrip(at(a), at(b), H * 60 + M, ctx),
              series: planTripSeries(at(a), at(b), H * 60 + M, ctx) };
   };
@@ -1478,6 +1491,7 @@ function dayLabel(days) {
   if (days === 1) return T.tomorrow;
   const d = new Date();
   d.setDate(d.getDate() + days);
+  if (days >= 7) return monthDay(d);     // 요일만으로는 어느 주인지 모른다
   return T.weekdays[d.getDay()];
 }
 
@@ -1541,7 +1555,7 @@ function routeTableFor(g, t, runs, period) {
   const stops = runs[0].stops;
   const rows = runs.flatMap(r => r.tripsMin.map(trip => ({ r, trip })))
                    .sort((a, b) => a.trip[0] - b.trip[0]);
-  const running = today().runs;
+  const running = runsOn(runs[0], today());
   const nextIdx = running ? rows.findIndex(x => x.trip[0] >= t) : -1;
 
   const head = stops.map(n => `<th scope="col">${stopLabel(n)}</th>`).join('');
@@ -1568,7 +1582,9 @@ function timetableView(t) {
   const period = focusGroup && isExt(focusGroup) ? periodSwitch(focusGroup) : '';
   const tables = groups.map(g => routeTable(g, t)).filter(Boolean).join('');
   if (!tables) return `<div class="notice warn">${T.notRunning}</div>`;
-  return period + tables + `<div class="notice">${T.timetableHint}</div>`;
+  const off = today().noLoops;
+  const quiet = off && !isExt(focusGroup) ? `<div class="notice warn">${noLoopsText(off)}</div>` : '';
+  return period + quiet + tables + `<div class="notice">${T.timetableHint}</div>`;
 }
 
 function stopCard(name, t, walk) {
@@ -1656,7 +1672,7 @@ function drawHero(t, walks, walkTo) {
      보여 줄 것이 없으니 그때만 사유를 적는다. */
   const day = today();
   if (!best) {
-    const quiet = day.runs ? T.notRunning
+    const quiet = day.runs ? (day.noLoops ? noLoopsText(day.noLoops) : T.notRunning)
       : (day.why === 'weekend' ? T.noWeekend : T.noHoliday(day.name));
     setHero(el, `<span class="hero-quiet">${quiet}</span>`, () => sheet.goto(1), quiet);
     return;
@@ -1859,6 +1875,8 @@ function render() {
   const day = today();
   if (!day.runs) {
     html += `<div class="notice warn">${day.why === 'weekend' ? T.noWeekend : T.noHoliday(day.name)}</div>`;
+  } else if (day.noLoops) {
+    html += `<div class="notice warn">${noLoopsText(day.noLoops)}</div>`;
   } else if (running === 0) {
     html += `<div class="notice warn">${T.notRunning}</div>`;
   }
@@ -2381,6 +2399,18 @@ function pointActions(ll, label, autoPan = true) {
 /* 지도 길게 누르기 (터치) 와 오른쪽 클릭 모두 contextmenu 로 들어온다 */
 map.on('contextmenu', e => { if (!guiding()) pointActions(e.latlng, T.mapPoint); });
 
+/* 플래너에 넘길 것. 오늘 다니는 노선과, 오늘 차가 없을 때 볼 다음 운행일들.
+   오늘이 운행일이 아니면 다음 운행일의 노선으로 찾는다. */
+function tripContext() {
+  const next = nextServiceDays();
+  const service = today().runs ? today() : (next[0]?.service || today());
+  return {
+    ROUTES, STOP_LIST, walk: walkNet,
+    isOn: r => runsOn(r, service),
+    nextDays: next.map(n => ({ days: n.days, isOn: r => runsOn(r, n.service) })),
+  };
+}
+
 function runTrip() {
   drawEnds();                          // 한쪽만 찍혀 있어도 그 자리는 보여 준다
   if (!tripFrom || !tripTo) { tripPlans = []; collapseForm(false); layerTrip.clearLayers(); render(); return; }
@@ -2388,15 +2418,15 @@ function runTrip() {
   /* 지도에서 한 노선만 보고 있다고 해서 그 노선으로만 길을 찾으면 안 된다.
      isOn 은 화면에 무엇을 그릴지 고르는 것이지 어느 차를 탈 수 있는지가
      아니다 — 유강을 켜 둔 채 길찾기를 하면 순환이 통째로 사라졌다. */
-  const ctx = { ROUTES, STOP_LIST, isOn: () => true, walk: walkNet };
+  const ctx = tripContext();
   // 기한이 이미 지났으면 다음 운행일로 본다 (시간표가 하루치뿐이다)
   planIdx = 0;                         // 새 결과는 첫 안을 펼친다
   tripPlans = planTripSeries(tripFrom, tripTo, t, ctx);
   /* 플래너는 요일을 보지 않는다 — 시간표만 본다. 그래서 주말·공휴일에도
-     오늘 버스가 있는 것처럼 내놓는다. 시간표는 어느 운행일이든 같으므로
+     오늘 버스가 있는 것처럼 내놓는다. 다음 운행일의 노선으로 찾았으므로
      답 자체는 맞지만, 그것이 '오늘' 이 아니라는 말은 해야 한다. */
   if (!today().runs) for (const p of tripPlans) {
-    if (p.legs.some(l => l.kind === 'ride')) p.nextDay = true;
+    if (!p.nextDay && p.legs.some(l => l.kind === 'ride')) p.nextDay = ctx.nextDays[0]?.days || 1;
   }
   drawEnds();
   /* 눌러 둔 버스의 자취는 놓는다. 길찾기 결과가 뜨면 render 가 그 자취를
@@ -2512,7 +2542,7 @@ function planCard(plan, i) {
     ? `${fmt(leave)} → ${fmt(plan.arrive)} · ${T.boardAt(shortLabel(stopLabel(first.from)), fmt(first.depart))}${again}`
     : `${fmt(leave)} → ${fmt(plan.arrive)} · ${T.walkOnly}`;
   // 다음 운행일 것은 지금 탈 수 있는 것과 섞이지 않게 따로 표시한다
-  const day = plan.nextDay ? dayLabel(nextServiceDay()?.days || 1) : '';
+  const day = plan.nextDay ? dayLabel(plan.nextDay) : '';
   /* 고른 것만 구간을 펼친다. 칩은 견주기에는 좋지만 어디서 내리는지를
      말해 주지 않는다 — 그렇다고 모두 펼치면 다시 긴 목록이 된다. */
   const open = i === planIdx;

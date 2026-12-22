@@ -22,6 +22,16 @@ def _years():
 # 자료가 제 판단보다 근거가 낫다. 예외를 두려면 근거를 확인하고 여기에 적는다.
 
 
+# 순환노선만 쉬는 기간. 지곡·유강은 평소 시간표대로 다닌다.
+# 원본 안내 페이지에는 올라오지 않으므로 총무팀 교내회보를 보고 손으로 적는다.
+# 양 끝 날짜를 포함한다. 지난 것은 지워도 된다.
+NO_LOOPS = [
+    # 2026-12-22 교내회보 "집중휴가 기간 중 셔틀버스 운행 변경 안내"
+    {"from": "2026-12-28", "to": "2026-12-31",
+     "ko": "집중휴가", "en": "University vacation"},
+]
+
+
 def _get(name):
     """JSON 이 없는 해는 CSV 로 온다 — 둘 다 받아 같은 모양으로 돌려준다"""
     try:
@@ -78,6 +88,7 @@ def build():
     return {
         "weekdaysOnly": True,
         "holidays": days,
+        "noLoops": NO_LOOPS,
         # 자료가 있는 기간. 이 밖의 날짜는 공휴일 판정을 할 수 없다.
         "from": f'{min(years)}-01-01' if years else None,
         "to": f'{max(years)}-12-31' if years else None,
